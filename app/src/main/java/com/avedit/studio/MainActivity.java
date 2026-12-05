@@ -30,11 +30,14 @@ import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -47,10 +50,13 @@ public final class MainActivity extends Activity {
     private static final int PICK_COVER = 1;
     private static final int PICK_TRACKS = 2;
     private static final int NOTIFY = 3;
+    private static final int REPLACE_TRACK = 4;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService thumbnails = Executors.newSingleThreadExecutor();
     private final List<Uri> tracks = new ArrayList<>();
+    private final Map<Uri, String> trackNames = new HashMap<>();
+    private int replacingTrack = -1;
     private SharedPreferences project;
     private Uri cover;
     private ImageView preview;
@@ -69,6 +75,9 @@ public final class MainActivity extends Activity {
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         exportQueued = savedInstanceState != null && savedInstanceState.getBoolean("export_queued");
+        if (savedInstanceState != null) {
+            replacingTrack = savedInstanceState.getInt("replacing_track", -1);
+        }
         project = getSharedPreferences("project", MODE_PRIVATE);
         restoreProject();
         buildScreen();
@@ -79,6 +88,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle state) {
         state.putBoolean("export_queued", exportQueued);
+        state.putInt("replacing_track", replacingTrack);
         super.onSaveInstanceState(state);
     }
 
@@ -149,7 +159,8 @@ public final class MainActivity extends Activity {
         add(screen, coverPicker, 8);
 
         add(screen, text("Track list", 20, TEXT, true), 22);
-        add(screen, text("Tracks play in order and repeat as needed.", 14, MUTED, false), 4);
+        add(screen, text("Tracks repeat as needed. Tap a track name to replace its file.",
+                14, MUTED, false), 4);
         playlist = column();
         add(screen, playlist, 8);
         audioPicker = button("Add audio files", false, () -> pick(PICK_TRACKS, "audio/*", true));
@@ -217,8 +228,19 @@ public final class MainActivity extends Activity {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(dp(12), dp(4), dp(4), dp(4));
             row.setBackground(shape(PANEL, 10));
-            TextView name = text((index + 1) + ". " + displayName(tracks.get(index)), 14, TEXT, false);
+            Uri uri = tracks.get(index);
+            String label = trackNames.computeIfAbsent(uri, this::displayName);
+            TextView name = text((index + 1) + ". " + label, 14, TEXT, false);
             name.setPadding(0, 0, dp(5), 0);
+            name.setMinHeight(dp(48));
+            name.setGravity(Gravity.CENTER_VERTICAL);
+            if (editing) {
+                name.setContentDescription("Replace track " + (index + 1) + ", " + label);
+                name.setOnClickListener(clicked -> {
+                    replacingTrack = position;
+                    pick(REPLACE_TRACK, "audio/*", false);
+                });
+            }
             row.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
             addTrackAction(row, "↑", "Move track " + (index + 1) + " up", editing && index > 0,
                     () -> moveTrack(position, position - 1));
@@ -226,6 +248,7 @@ public final class MainActivity extends Activity {
                     editing && index + 1 < tracks.size(), () -> moveTrack(position, position + 1));
             addTrackAction(row, "×", "Remove track " + (index + 1), editing, () -> {
                 Uri removed = tracks.remove(position);
+                trackNames.remove(removed);
                 saveProject();
                 releaseIfUnused(removed);
                 renderPlaylist();
@@ -285,12 +308,28 @@ public final class MainActivity extends Activity {
             }
             saveProject();
             renderPlaylist();
+        } else if (request == REPLACE_TRACK && replacingTrack >= 0 && replacingTrack < tracks.size()) {
+            Uri uri = data.getData();
+            int position = replacingTrack;
+            replacingTrack = -1;
+            int existing = tracks.indexOf(uri);
+            if (existing >= 0 && existing != position) {
+                toast("That file is already in the track list.");
+            } else if (keepAccess(uri)) {
+                Uri previous = tracks.set(position, uri);
+                trackNames.remove(previous);
+                trackNames.put(uri, displayName(uri));
+                saveProject();
+                releaseIfUnused(previous);
+                renderPlaylist();
+            }
         }
     }
 
     private void addTrack(Uri uri) {
         if (!tracks.contains(uri) && keepAccess(uri)) {
             tracks.add(uri);
+            trackNames.put(uri, displayName(uri));
         }
     }
 
@@ -336,17 +375,28 @@ public final class MainActivity extends Activity {
         try {
             JSONArray saved = new JSONArray(project.getString("tracks", "[]"));
             for (int index = 0; index < saved.length(); index++) {
-                tracks.add(Uri.parse(saved.getString(index)));
+                JSONObject track = saved.optJSONObject(index);
+                if (track == null) {
+                    tracks.add(Uri.parse(saved.getString(index)));
+                } else {
+                    Uri uri = Uri.parse(track.getString("uri"));
+                    tracks.add(uri);
+                    if (track.has("name")) {
+                        trackNames.put(uri, track.getString("name"));
+                    }
+                }
             }
         } catch (JSONException error) {
             tracks.clear();
+            trackNames.clear();
         }
     }
 
     private void saveProject() {
         JSONArray saved = new JSONArray();
         for (Uri track : tracks) {
-            saved.put(track.toString());
+            saved.put(new JSONObject(Map.of("uri", track.toString(),
+                    "name", trackNames.computeIfAbsent(track, this::displayName))));
         }
         project.edit().putString("cover", cover == null ? null : cover.toString())
                 .putString("tracks", saved.toString()).apply();

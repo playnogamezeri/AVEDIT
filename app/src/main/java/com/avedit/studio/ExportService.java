@@ -28,15 +28,16 @@ import androidx.media3.transformer.Composition;
 import androidx.media3.transformer.DefaultEncoderFactory;
 import androidx.media3.transformer.ExportException;
 import androidx.media3.transformer.ExportResult;
-import androidx.media3.transformer.InAppMp4Muxer;
-import androidx.media3.transformer.ProgressHolder;
 import androidx.media3.transformer.Transformer;
 import androidx.media3.transformer.VideoEncoderSettings;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executors;
@@ -55,12 +56,13 @@ public final class ExportService extends Service {
     static Status status = new Status(false, -1, "");
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final ProgressHolder progress = new ProgressHolder();
+    private ExportProgressMuxer renderProgress;
     private Transformer transformer;
     private PowerManager.WakeLock wakeLock;
     private volatile boolean cancelled;
     private boolean working;
     private boolean destroyed;
+    private File exportDirectory;
     private File coverFile;
     private File videoFile;
 
@@ -111,33 +113,84 @@ public final class ExportService extends Service {
         }
 
         working = true;
-        worker.execute(() -> {
-            try {
-                coverFile = File.createTempFile("avedit-cover-", ".png", getCacheDir());
-                videoFile = File.createTempFile("avedit-video-", ".mp4", getCacheDir());
-                VideoComposition.prepareCover(getContentResolver(), Uri.parse(image), coverFile);
-                main.post(() -> {
-                    if (destroyed) {
-                        return;
-                    }
-                    working = false;
-                    if (cancelled) {
-                        finish("Export cancelled.");
-                    } else {
-                        startEncoding(tracks);
-                    }
-                });
-            } catch (IOException | RuntimeException error) {
-                main.post(() -> {
-                    if (destroyed) {
-                        return;
-                    }
-                    working = false;
-                    reportFailure("Couldn’t open the cover image. Try choosing it again.", error);
-                });
-            }
-        });
+        worker.execute(() -> prepareExport(Uri.parse(image), tracks));
         return START_NOT_STICKY;
+    }
+
+    private void prepareExport(Uri image, List<Uri> tracks) {
+        String failure = "Couldn’t prepare storage for the export. Check available space.";
+        try {
+            File location = getNoBackupFilesDir();
+            File[] stale = location.listFiles(file -> file.getName().startsWith("avedit-export-")
+                    && System.currentTimeMillis() - file.lastModified() > 24 * 60 * 60 * 1000L);
+            if (stale != null) {
+                for (File directory : stale) {
+                    deleteExportFiles(directory);
+                }
+            }
+            exportDirectory = Files.createTempDirectory(location.toPath(), "avedit-export-").toFile();
+            coverFile = new File(exportDirectory, "cover.png");
+            videoFile = new File(exportDirectory, "video.mp4");
+            failure = "Couldn’t read the cover image. Choose it again and check available space.";
+            VideoComposition.prepareCover(getContentResolver(), image, coverFile);
+
+            byte[] buffer = new byte[256 * 1024];
+            List<Uri> localTracks = new ArrayList<>(tracks.size());
+            for (int index = 0; index < tracks.size() && !cancelled; index++) {
+                int number = index + 1;
+                main.post(() -> {
+                    if (!destroyed && !cancelled) {
+                        publishStatus(new Status(true, -1, "Preparing audio " + number + " of "
+                                + tracks.size() + "…"));
+                    }
+                });
+                failure = "Couldn’t read or copy track " + number
+                        + ". Tap that track’s name and choose a local copy from Downloads or Music."
+                        + " Check available space.";
+                File localTrack = new File(exportDirectory, "track-" + number);
+                copyTrack(tracks.get(index), localTrack, buffer);
+                if (!cancelled) {
+                    localTracks.add(Uri.fromFile(localTrack));
+                }
+            }
+
+            main.post(() -> {
+                if (destroyed) {
+                    return;
+                }
+                working = false;
+                if (cancelled) {
+                    finish("Export cancelled.");
+                } else {
+                    startEncoding(localTracks);
+                }
+            });
+        } catch (IOException | RuntimeException error) {
+            String message = failure;
+            main.post(() -> {
+                if (!destroyed) {
+                    working = false;
+                    reportFailure(message, error);
+                }
+            });
+        }
+    }
+
+    private void copyTrack(Uri source, File destination, byte[] buffer) throws IOException {
+        try (InputStream input = getContentResolver().openInputStream(source)) {
+            if (input == null) {
+                throw new IOException("File provider did not open the track.");
+            }
+            try (OutputStream stream = new FileOutputStream(destination)) {
+                int count;
+                while (!cancelled && (count = input.read(buffer)) != -1) {
+                    stream.write(buffer, 0, count);
+                }
+            }
+        }
+        if (!cancelled && destination.length() == 0) {
+            throw new IOException("The track is empty.");
+        }
     }
 
     private void startEncoding(List<Uri> tracks) {
@@ -148,10 +201,10 @@ public final class ExportService extends Service {
                     .setRequestedAudioEncoderSettings(new AudioEncoderSettings.Builder()
                             .setBitrate(192_000).build())
                     .build();
+            renderProgress = new ExportProgressMuxer(VideoComposition.DURATION_MS * 1000);
             transformer = new Transformer.Builder(this)
                     .setEncoderFactory(encoders)
-                    .setMuxerFactory(new InAppMp4Muxer.Factory()
-                            .setVideoDurationUs(VideoComposition.DURATION_MS * 1000))
+                    .setMuxerFactory(renderProgress)
                     .setVideoMimeType(MimeTypes.VIDEO_H264)
                     .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     .addListener(new Transformer.Listener() {
@@ -185,15 +238,7 @@ public final class ExportService extends Service {
         if (transformer == null) {
             return;
         }
-        int state = transformer.getProgress(progress);
-        int percent = state == Transformer.PROGRESS_STATE_AVAILABLE ? progress.progress : -1;
-        if (percent >= 100) {
-            // Media3 can report 100% as soon as it queues the cover image.
-            // The MP4 is still rendering until Transformer calls onCompleted.
-            publishStatus(new Status(true, -1, "Rendering audio and video…"));
-        } else {
-            publishStatus(new Status(true, percent, "Rendering video…"));
-        }
+        publishStatus(new Status(true, renderProgress.percent(), "Rendering MP4…"));
         main.postDelayed(this::pollProgress, 1000);
     }
 
@@ -366,18 +411,24 @@ public final class ExportService extends Service {
         if (status.active()) {
             status = new Status(false, -1, "Export interrupted.");
         }
-        worker.execute(() -> {
-            if (coverFile != null) {
-                coverFile.delete();
-            }
-            if (videoFile != null) {
-                videoFile.delete();
-            }
-        });
+        worker.execute(() -> deleteExportFiles(exportDirectory));
         worker.shutdown();
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
         }
         super.onDestroy();
+    }
+
+    private static void deleteExportFiles(File directory) {
+        if (directory == null) {
+            return;
+        }
+        File[] files = directory.listFiles();
+        if (files != null) {
+            for (File file : files) {
+                file.delete();
+            }
+        }
+        directory.delete();
     }
 }
