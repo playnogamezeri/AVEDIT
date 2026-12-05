@@ -30,7 +30,6 @@ import java.util.List;
 final class VideoComposition {
     static final int WIDTH = 1280;
     static final int HEIGHT = 720;
-    static final long DURATION_MS = 60 * 60 * 1000L;
 
     static Bitmap decodeFit(ContentResolver resolver, Uri uri, int width, int height)
             throws IOException {
@@ -67,13 +66,7 @@ final class VideoComposition {
         }
     }
 
-    static Composition create(File cover, List<Uri> tracks) {
-        MediaItem stillImage = new MediaItem.Builder()
-                .setUri(Uri.fromFile(cover))
-                .setMimeType(MimeTypes.IMAGE_PNG)
-                .setImageDurationMs(DURATION_MS)
-                .build();
-        EditedMediaItem video = new EditedMediaItem.Builder(stillImage).setFrameRate(24).build();
+    static Composition joinAudio(List<Uri> tracks) {
         List<EditedMediaItem> music = new ArrayList<>();
         for (Uri track : tracks) {
             SonicAudioProcessor sampleRate = new SonicAudioProcessor();
@@ -86,10 +79,21 @@ final class VideoComposition {
                     .setEffects(new Effects(List.of(sampleRate, channels), List.of()))
                     .build());
         }
-        EditedMediaItemSequence audio = new EditedMediaItemSequence.Builder(music)
-                .setIsLooping(true)
+        return new Composition.Builder(new EditedMediaItemSequence.Builder(music).build()).build();
+    }
+
+    static Composition create(File cover, File playlist, long durationUs) {
+        MediaItem stillImage = new MediaItem.Builder()
+                .setUri(Uri.fromFile(cover))
+                .setMimeType(MimeTypes.IMAGE_PNG)
+                .setImageDurationMs((durationUs + 999) / 1000)
                 .build();
-        return new Composition.Builder(new EditedMediaItemSequence.Builder(video).build(), audio)
+        EditedMediaItem video = new EditedMediaItem.Builder(stillImage).setFrameRate(24).build();
+        EditedMediaItem audio = new EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(playlist)))
+                .build();
+        return new Composition.Builder(new EditedMediaItemSequence.Builder(video).build(),
+                new EditedMediaItemSequence.Builder(audio).build())
+                .setTransmuxAudio(true)
                 .build();
     }
 }

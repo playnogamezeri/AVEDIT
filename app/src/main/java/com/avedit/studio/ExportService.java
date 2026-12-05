@@ -65,6 +65,8 @@ public final class ExportService extends Service {
     private File exportDirectory;
     private File coverFile;
     private File videoFile;
+    private File playlistFile;
+    private long playlistDurationUs;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -131,6 +133,7 @@ public final class ExportService extends Service {
             exportDirectory = Files.createTempDirectory(location.toPath(), "avedit-export-").toFile();
             coverFile = new File(exportDirectory, "cover.png");
             videoFile = new File(exportDirectory, "video.mp4");
+            playlistFile = new File(exportDirectory, "playlist.m4a");
             failure = "Couldn’t read the cover image. Choose it again and check available space.";
             VideoComposition.prepareCover(getContentResolver(), image, coverFile);
 
@@ -162,7 +165,7 @@ public final class ExportService extends Service {
                 if (cancelled) {
                     finish("Export cancelled.");
                 } else {
-                    startEncoding(localTracks);
+                    joinAudio(localTracks);
                 }
             });
         } catch (IOException | RuntimeException error) {
@@ -193,15 +196,73 @@ public final class ExportService extends Service {
         }
     }
 
-    private void startEncoding(List<Uri> tracks) {
+    private void joinAudio(List<Uri> tracks) {
+        publishStatus(new Status(true, -1, "Joining playlist audio…"));
+        try {
+            DefaultEncoderFactory encoders = new DefaultEncoderFactory.Builder(this)
+                    .setRequestedAudioEncoderSettings(new AudioEncoderSettings.Builder()
+                            .setBitrate(192_000).build())
+                    .build();
+            transformer = new Transformer.Builder(this)
+                    .setEncoderFactory(encoders)
+                    .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                    .addListener(new Transformer.Listener() {
+                        @Override
+                        public void onCompleted(Composition composition, ExportResult result) {
+                            transformer = null;
+                            inspectJoinedAudio();
+                        }
+
+                        @Override
+                        public void onError(Composition composition, ExportResult result,
+                                            ExportException error) {
+                            transformer = null;
+                            reportFailure("Couldn’t join the audio tracks (" + error.getErrorCodeName()
+                                    + "). Check the selected files and available space.", error);
+                        }
+                    })
+                    .build();
+            transformer.start(VideoComposition.joinAudio(tracks), playlistFile.getAbsolutePath());
+        } catch (RuntimeException error) {
+            reportFailure("Couldn’t start joining the selected tracks.", error);
+        }
+    }
+
+    private void inspectJoinedAudio() {
+        working = true;
+        worker.execute(() -> {
+            try {
+                long durationUs = AudioDuration.readUs(playlistFile);
+                main.post(() -> {
+                    if (destroyed) {
+                        return;
+                    }
+                    working = false;
+                    if (cancelled) {
+                        finish("Export cancelled.");
+                    } else {
+                        playlistDurationUs = durationUs;
+                        startEncoding();
+                    }
+                });
+            } catch (IOException | RuntimeException error) {
+                main.post(() -> {
+                    if (!destroyed) {
+                        working = false;
+                        reportFailure("Couldn’t read the joined audio duration.", error);
+                    }
+                });
+            }
+        });
+    }
+
+    private void startEncoding() {
         try {
             DefaultEncoderFactory encoders = new DefaultEncoderFactory.Builder(this)
                     .setRequestedVideoEncoderSettings(new VideoEncoderSettings.Builder()
                             .setBitrate(1_000_000).build())
-                    .setRequestedAudioEncoderSettings(new AudioEncoderSettings.Builder()
-                            .setBitrate(192_000).build())
                     .build();
-            renderProgress = new ExportProgressMuxer(VideoComposition.DURATION_MS * 1000);
+            renderProgress = new ExportProgressMuxer(playlistDurationUs);
             transformer = new Transformer.Builder(this)
                     .setEncoderFactory(encoders)
                     .setMuxerFactory(renderProgress)
@@ -227,7 +288,7 @@ public final class ExportService extends Service {
                         }
                     })
                     .build();
-            transformer.start(VideoComposition.create(coverFile, tracks), videoFile.getAbsolutePath());
+            transformer.start(VideoComposition.create(coverFile, playlistFile, playlistDurationUs), videoFile.getAbsolutePath());
             main.post(this::pollProgress);
         } catch (RuntimeException error) {
             reportFailure("Couldn’t start encoding. Check the selected files and free space.", error);
@@ -252,7 +313,7 @@ public final class ExportService extends Service {
                 main.post(() -> {
                     if (!destroyed) {
                         working = false;
-                        reportFailure("The rendered file is missing a full hour of audio or video. "
+                        reportFailure("The rendered file is missing part of its audio or video. "
                                 + "Check the selected tracks and try again.", error);
                     }
                 });
@@ -310,7 +371,7 @@ public final class ExportService extends Service {
                     }
                     working = false;
                     if (completed) {
-                        finish("Saved to Movies/AVEDIT.");
+                        finish("Saved to Movies/AVEDIT · " + AudioDuration.format(playlistDurationUs));
                     } else if (cancelled) {
                         finish("Export cancelled.");
                     } else {
@@ -332,14 +393,14 @@ public final class ExportService extends Service {
                 String mime = format.getString(MediaFormat.KEY_MIME);
                 if (MimeTypes.VIDEO_H264.equals(mime) || MimeTypes.AUDIO_AAC.equals(mime)) {
                     long durationUs = format.getLong(MediaFormat.KEY_DURATION, 0);
-                    if (Math.abs(durationUs - VideoComposition.DURATION_MS * 1000) <= 1_000_000L) {
+                    if (durationUs > 0 && Math.abs(durationUs - playlistDurationUs) <= 100_000L) {
                         video |= MimeTypes.VIDEO_H264.equals(mime);
                         audio |= MimeTypes.AUDIO_AAC.equals(mime);
                     }
                 }
             }
             if (!video || !audio) {
-                throw new IOException("The export is missing an hour-long video or audio track.");
+                throw new IOException("The output audio or video length does not match the joined playlist.");
             }
         } finally {
             extractor.release();

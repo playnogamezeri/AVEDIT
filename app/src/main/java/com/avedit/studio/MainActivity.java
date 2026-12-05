@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 public final class MainActivity extends Activity {
     private static final int BACKGROUND = 0xff111319;
@@ -54,14 +55,19 @@ public final class MainActivity extends Activity {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService thumbnails = Executors.newSingleThreadExecutor();
+    private final ExecutorService durationReader = Executors.newSingleThreadExecutor();
     private final List<Uri> tracks = new ArrayList<>();
     private final Map<Uri, String> trackNames = new HashMap<>();
+    private final Map<Uri, Long> trackDurations = new HashMap<>();
+    private Future<?> durationJob;
+    private int durationRequest;
     private int replacingTrack = -1;
     private SharedPreferences project;
     private Uri cover;
     private ImageView preview;
     private TextView coverPlaceholder;
     private LinearLayout playlist;
+    private TextView playlistLength;
     private TextView status;
     private ProgressBar progress;
     private Button export;
@@ -83,6 +89,7 @@ public final class MainActivity extends Activity {
         buildScreen();
         refreshCover();
         renderPlaylist();
+        refreshPlaylistLength();
     }
 
     @Override
@@ -107,6 +114,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         thumbnails.shutdownNow();
+        durationReader.shutdownNow();
         super.onDestroy();
     }
 
@@ -134,7 +142,7 @@ public final class MainActivity extends Activity {
         TextView title = text("AVEDIT", 34, TEXT, true);
         screen.addView(title);
         screen.addView(text("YouTube music video maker", 16, MUTED, false));
-        TextView spec = text("1 hour  ·  720p  ·  MP4", 15, ACCENT, true);
+        TextView spec = text("720p  ·  MP4", 15, ACCENT, true);
         add(screen, spec, 12);
         add(screen, text("Cover image", 20, TEXT, true), 24);
 
@@ -159,7 +167,7 @@ public final class MainActivity extends Activity {
         add(screen, coverPicker, 8);
 
         add(screen, text("Track list", 20, TEXT, true), 22);
-        add(screen, text("Tracks repeat as needed. Tap a track name to replace its file.",
+        add(screen, text("Tracks play once in order. Tap a track name to replace its file.",
                 14, MUTED, false), 4);
         playlist = column();
         add(screen, playlist, 8);
@@ -170,8 +178,11 @@ public final class MainActivity extends Activity {
         exportControls.setBackgroundColor(PANEL);
         exportControls.setPadding(dp(20), dp(10), dp(20), dp(10));
         root.addView(exportControls, new LinearLayout.LayoutParams(-1, -2));
-        export = button("Export 1-hour video", true, this::exportPressed);
-        add(exportControls, export, 0);
+        playlistLength = text("", 14, TEXT, true);
+        playlistLength.setGravity(Gravity.CENTER);
+        add(exportControls, playlistLength, 0);
+        export = button("Export video", true, this::exportPressed);
+        add(exportControls, export, 6);
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
         progress.setVisibility(View.GONE);
@@ -252,9 +263,57 @@ public final class MainActivity extends Activity {
                 saveProject();
                 releaseIfUnused(removed);
                 renderPlaylist();
+                refreshPlaylistLength();
             });
             add(playlist, row, index == 0 ? 0 : 5);
         }
+    }
+
+    private void refreshPlaylistLength() {
+        int request = ++durationRequest;
+        if (durationJob != null) {
+            durationJob.cancel(true);
+        }
+        trackDurations.keySet().retainAll(tracks);
+        List<Uri> unread = new ArrayList<>(tracks);
+        unread.removeAll(trackDurations.keySet());
+        if (unread.isEmpty()) {
+            showPlaylistLength();
+            return;
+        }
+        playlistLength.setText("Calculating playlist length…");
+        durationJob = durationReader.submit(() -> {
+            Map<Uri, Long> durations = new HashMap<>();
+            for (Uri uri : unread) {
+                if (Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                try {
+                    durations.put(uri, AudioDuration.readUs(this, uri));
+                } catch (IOException | RuntimeException error) {
+                    durations.put(uri, -1L);
+                }
+            }
+            runOnUiThread(() -> {
+                if (!isDestroyed() && request == durationRequest) {
+                    trackDurations.putAll(durations);
+                    showPlaylistLength();
+                }
+            });
+        });
+    }
+
+    private void showPlaylistLength() {
+        long totalUs = 0;
+        for (Uri uri : tracks) {
+            long durationUs = trackDurations.get(uri);
+            if (durationUs < 0) {
+                playlistLength.setText("Playlist length will be calculated during export");
+                return;
+            }
+            totalUs += durationUs;
+        }
+        playlistLength.setText(getString(R.string.playlist_length, AudioDuration.format(totalUs)));
     }
 
     private void addTrackAction(LinearLayout row, String label, String description, boolean enabled,
@@ -308,6 +367,7 @@ public final class MainActivity extends Activity {
             }
             saveProject();
             renderPlaylist();
+            refreshPlaylistLength();
         } else if (request == REPLACE_TRACK && replacingTrack >= 0 && replacingTrack < tracks.size()) {
             Uri uri = data.getData();
             int position = replacingTrack;
@@ -317,11 +377,13 @@ public final class MainActivity extends Activity {
                 toast("That file is already in the track list.");
             } else if (keepAccess(uri)) {
                 Uri previous = tracks.set(position, uri);
+                trackDurations.remove(previous);
                 trackNames.remove(previous);
                 trackNames.put(uri, displayName(uri));
                 saveProject();
                 releaseIfUnused(previous);
                 renderPlaylist();
+                refreshPlaylistLength();
             }
         }
     }
@@ -456,7 +518,7 @@ public final class MainActivity extends Activity {
         audioPicker.setEnabled(!active);
         export.setEnabled(active || (cover != null && !tracks.isEmpty()));
         export.setAlpha(export.isEnabled() ? 1 : 0.45f);
-        export.setText(active ? "Cancel export" : "Export 1-hour video");
+        export.setText(active ? "Cancel export" : "Export video");
         progress.setVisibility(active ? View.VISIBLE : View.GONE);
         boolean unknown = current.progress() < 0;
         progress.setIndeterminate(unknown);
