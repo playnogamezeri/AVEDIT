@@ -188,7 +188,9 @@ public final class ExportService extends Service {
         int state = transformer.getProgress(progress);
         int percent = state == Transformer.PROGRESS_STATE_AVAILABLE ? progress.progress : -1;
         if (percent >= 100) {
-            publishStatus(new Status(true, -1, "Waiting for the encoder to finish…"));
+            // Media3 can report 100% as soon as it queues the cover image.
+            // The MP4 is still rendering until Transformer calls onCompleted.
+            publishStatus(new Status(true, -1, "Rendering audio and video…"));
         } else {
             publishStatus(new Status(true, percent, "Rendering video…"));
         }
