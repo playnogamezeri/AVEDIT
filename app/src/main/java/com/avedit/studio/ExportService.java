@@ -1,0 +1,377 @@
+package com.avedit.studio;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.ContentValues;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.MediaStore;
+import android.util.Log;
+
+import androidx.annotation.OptIn;
+import androidx.media3.common.MimeTypes;
+import androidx.media3.common.util.UnstableApi;
+import androidx.media3.transformer.AudioEncoderSettings;
+import androidx.media3.transformer.Composition;
+import androidx.media3.transformer.DefaultEncoderFactory;
+import androidx.media3.transformer.ExportException;
+import androidx.media3.transformer.ExportResult;
+import androidx.media3.transformer.InAppMp4Muxer;
+import androidx.media3.transformer.ProgressHolder;
+import androidx.media3.transformer.Transformer;
+import androidx.media3.transformer.VideoEncoderSettings;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
+
+@OptIn(markerClass = UnstableApi.class)
+public final class ExportService extends Service {
+    static final String START = "com.avedit.studio.START_EXPORT";
+    static final String CANCEL = "com.avedit.studio.CANCEL_EXPORT";
+    static final String COVER = "cover";
+    static final String TRACKS = "tracks";
+    private static final int NOTIFICATION_ID = 1;
+    private static final String CHANNEL = "video_exports";
+
+    record Status(boolean active, int progress, String message) {}
+    static Status status = new Status(false, -1, "");
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ProgressHolder progress = new ProgressHolder();
+    private Transformer transformer;
+    private PowerManager.WakeLock wakeLock;
+    private volatile boolean cancelled;
+    private boolean working;
+    private boolean destroyed;
+    private File coverFile;
+    private File videoFile;
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (CANCEL.equals(intent.getAction())) {
+            if (status.active()) {
+                cancelExport();
+            } else {
+                stopSelf();
+            }
+            return START_NOT_STICKY;
+        }
+        if (status.active() && (working || transformer != null)) {
+            return START_NOT_STICKY;
+        }
+
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Video exports",
+                NotificationManager.IMPORTANCE_LOW));
+        status = new Status(true, -1, "Preparing export…");
+        int type = Build.VERSION.SDK_INT >= 35
+                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+                : ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+        startForeground(NOTIFICATION_ID, notification(), type);
+        wakeLock = getSystemService(PowerManager.class)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AVEDIT:VideoExport");
+        wakeLock.acquire(6 * 60 * 60 * 1000L);
+
+        String image = intent.getStringExtra(COVER);
+        ArrayList<String> files = intent.getStringArrayListExtra(TRACKS);
+        if (image == null || files == null || files.isEmpty()) {
+            finish("Choose a cover and at least one audio track.");
+            return START_NOT_STICKY;
+        }
+        List<Uri> tracks = new ArrayList<>(files.size());
+        for (String file : files) {
+            tracks.add(Uri.parse(file));
+        }
+
+        working = true;
+        worker.execute(() -> {
+            try {
+                coverFile = File.createTempFile("avedit-cover-", ".png", getCacheDir());
+                videoFile = File.createTempFile("avedit-video-", ".mp4", getCacheDir());
+                VideoComposition.prepareCover(getContentResolver(), Uri.parse(image), coverFile);
+                main.post(() -> {
+                    if (destroyed) {
+                        return;
+                    }
+                    working = false;
+                    if (cancelled) {
+                        finish("Export cancelled.");
+                    } else {
+                        startEncoding(tracks);
+                    }
+                });
+            } catch (IOException | RuntimeException error) {
+                main.post(() -> {
+                    if (destroyed) {
+                        return;
+                    }
+                    working = false;
+                    reportFailure("Couldn’t open the cover image. Try choosing it again.", error);
+                });
+            }
+        });
+        return START_NOT_STICKY;
+    }
+
+    private void startEncoding(List<Uri> tracks) {
+        try {
+            DefaultEncoderFactory encoders = new DefaultEncoderFactory.Builder(this)
+                    .setRequestedVideoEncoderSettings(new VideoEncoderSettings.Builder()
+                            .setBitrate(1_000_000).build())
+                    .setRequestedAudioEncoderSettings(new AudioEncoderSettings.Builder()
+                            .setBitrate(192_000).build())
+                    .build();
+            transformer = new Transformer.Builder(this)
+                    .setEncoderFactory(encoders)
+                    .setMuxerFactory(new InAppMp4Muxer.Factory()
+                            .setVideoDurationUs(VideoComposition.DURATION_MS * 1000))
+                    .setVideoMimeType(MimeTypes.VIDEO_H264)
+                    .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                    .addListener(new Transformer.Listener() {
+                        @Override
+                        public void onCompleted(Composition composition, ExportResult result) {
+                            transformer = null;
+                            if (cancelled) {
+                                finish("Export cancelled.");
+                            } else {
+                                saveVideo();
+                            }
+                        }
+
+                        @Override
+                        public void onError(Composition composition, ExportResult result,
+                                            ExportException error) {
+                            transformer = null;
+                            reportFailure("Couldn’t encode the video (" + error.getErrorCodeName()
+                                    + "). Check the audio files and available space.", error);
+                        }
+                    })
+                    .build();
+            transformer.start(VideoComposition.create(coverFile, tracks), videoFile.getAbsolutePath());
+            main.post(this::pollProgress);
+        } catch (RuntimeException error) {
+            reportFailure("Couldn’t start encoding. Check the selected files and free space.", error);
+        }
+    }
+
+    private void pollProgress() {
+        if (transformer == null) {
+            return;
+        }
+        int state = transformer.getProgress(progress);
+        int percent = state == Transformer.PROGRESS_STATE_AVAILABLE ? progress.progress : -1;
+        publishStatus(new Status(true, percent, "Rendering video…"));
+        main.postDelayed(this::pollProgress, 1000);
+    }
+
+    private void saveVideo() {
+        publishStatus(new Status(true, -1, "Saving to Movies/AVEDIT…"));
+        working = true;
+        worker.execute(() -> {
+            try {
+                verifyOutput();
+            } catch (IOException | RuntimeException error) {
+                main.post(() -> {
+                    if (!destroyed) {
+                        working = false;
+                        reportFailure("The rendered file is missing a full hour of audio or video. "
+                                + "Check the selected tracks and try again.", error);
+                    }
+                });
+                return;
+            }
+            Uri output = null;
+            boolean saved = false;
+            try {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Video.Media.DISPLAY_NAME,
+                        "AVEDIT-" + System.currentTimeMillis() + ".mp4");
+                values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/AVEDIT");
+                values.put(MediaStore.Video.Media.IS_PENDING, 1);
+                output = getContentResolver().insert(
+                        MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values);
+                if (output == null) {
+                    throw new IOException("Could not create output video.");
+                }
+                try (FileInputStream input = new FileInputStream(videoFile);
+                     OutputStream stream = getContentResolver().openOutputStream(output, "w")) {
+                    if (stream == null) {
+                        throw new IOException("Could not write output video.");
+                    }
+                    byte[] buffer = new byte[256 * 1024];
+                    int count;
+                    while (!cancelled && (count = input.read(buffer)) != -1) {
+                        stream.write(buffer, 0, count);
+                    }
+                }
+                if (!cancelled) {
+                    values.clear();
+                    values.put(MediaStore.Video.Media.IS_PENDING, 0);
+                    if (getContentResolver().update(output, values, null, null) != 1) {
+                        throw new IOException("Could not publish output video.");
+                    }
+                    saved = true;
+                    getSharedPreferences("project", MODE_PRIVATE).edit()
+                            .putString("last_video", output.toString()).apply();
+                }
+            } catch (IOException | RuntimeException error) {
+                Log.e("AVEDIT", "Saving export failed", error);
+            } finally {
+                if (!saved && output != null) {
+                    try {
+                        getContentResolver().delete(output, null, null);
+                    } catch (RuntimeException error) {
+                        Log.w("AVEDIT", "Could not remove the incomplete video", error);
+                    }
+                }
+                boolean completed = saved;
+                main.post(() -> {
+                    if (destroyed) {
+                        return;
+                    }
+                    working = false;
+                    if (completed) {
+                        finish("Saved to Movies/AVEDIT.");
+                    } else if (cancelled) {
+                        finish("Export cancelled.");
+                    } else {
+                        finish("Couldn’t save the MP4. Check available storage and try again.");
+                    }
+                });
+            }
+        });
+    }
+
+    private void verifyOutput() throws IOException {
+        MediaExtractor extractor = new MediaExtractor();
+        boolean video = false;
+        boolean audio = false;
+        try {
+            extractor.setDataSource(videoFile.getAbsolutePath());
+            for (int index = 0; index < extractor.getTrackCount(); index++) {
+                MediaFormat format = extractor.getTrackFormat(index);
+                String mime = format.getString(MediaFormat.KEY_MIME);
+                if (MimeTypes.VIDEO_H264.equals(mime) || MimeTypes.AUDIO_AAC.equals(mime)) {
+                    long durationUs = format.getLong(MediaFormat.KEY_DURATION, 0);
+                    if (Math.abs(durationUs - VideoComposition.DURATION_MS * 1000) <= 1_000_000L) {
+                        video |= MimeTypes.VIDEO_H264.equals(mime);
+                        audio |= MimeTypes.AUDIO_AAC.equals(mime);
+                    }
+                }
+            }
+            if (!video || !audio) {
+                throw new IOException("The export is missing an hour-long video or audio track.");
+            }
+        } finally {
+            extractor.release();
+        }
+    }
+
+    private void cancelExport() {
+        cancelled = true;
+        if (working) {
+            publishStatus(new Status(true, -1, "Cancelling export…"));
+        } else {
+            finish("Export cancelled.");
+        }
+    }
+
+    @Override
+    public void onTimeout(int startId, int foregroundServiceType) {
+        cancelled = true;
+        finish("Android stopped the export after the background processing time limit.");
+    }
+
+    private void reportFailure(String message, Exception error) {
+        Log.e("AVEDIT", message, error);
+        finish(cancelled ? "Export cancelled." : message);
+    }
+
+    private void finish(String message) {
+        if (transformer != null) {
+            transformer.cancel();
+            transformer = null;
+        }
+        status = new Status(false, -1, message);
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    private void publishStatus(Status next) {
+        status = next;
+        getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification());
+    }
+
+    private Notification notification() {
+        int immutable = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
+        PendingIntent open = PendingIntent.getActivity(this, 0,
+                new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), immutable);
+        PendingIntent cancel = PendingIntent.getService(this, 1,
+                new Intent(this, ExportService.class).setAction(CANCEL), immutable);
+        return new Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_sys_upload)
+                .setContentTitle("AVEDIT export")
+                .setContentText(status.message())
+                .setProgress(100, Math.max(status.progress(), 0), status.progress() < 0)
+                .setContentIntent(open)
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(null, "Cancel", cancel).build())
+                .build();
+    }
+
+    @Override
+    public void onDestroy() {
+        destroyed = true;
+        cancelled = true;
+        main.removeCallbacksAndMessages(null);
+        if (transformer != null) {
+            transformer.cancel();
+            transformer = null;
+        }
+        if (status.active()) {
+            status = new Status(false, -1, "Export interrupted.");
+        }
+        worker.execute(() -> {
+            if (coverFile != null) {
+                coverFile.delete();
+            }
+            if (videoFile != null) {
+                videoFile.delete();
+            }
+        });
+        worker.shutdown();
+        if (wakeLock != null && wakeLock.isHeld()) {
+            wakeLock.release();
+        }
+        super.onDestroy();
+    }
+}
