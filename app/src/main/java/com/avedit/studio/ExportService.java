@@ -187,7 +187,11 @@ public final class ExportService extends Service {
         }
         int state = transformer.getProgress(progress);
         int percent = state == Transformer.PROGRESS_STATE_AVAILABLE ? progress.progress : -1;
-        publishStatus(new Status(true, percent, "Rendering video…"));
+        if (percent >= 100) {
+            publishStatus(new Status(true, -1, "Waiting for the encoder to finish…"));
+        } else {
+            publishStatus(new Status(true, percent, "Rendering video…"));
+        }
         main.postDelayed(this::pollProgress, 1000);
     }
 

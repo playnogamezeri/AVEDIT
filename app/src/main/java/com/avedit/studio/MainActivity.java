@@ -101,12 +101,14 @@ public final class MainActivity extends Activity {
     }
 
     private void buildScreen() {
+        LinearLayout root = column();
+        root.setBackgroundColor(BACKGROUND);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(BACKGROUND);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
-            scroll.setOnApplyWindowInsetsListener((view, insets) -> {
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
                 android.graphics.Insets edge = insets.getInsets(
                         WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                 view.setPadding(edge.left, edge.top, edge.right, edge.bottom);
@@ -117,7 +119,7 @@ public final class MainActivity extends Activity {
         LinearLayout screen = column();
         screen.setPadding(dp(20), dp(20), dp(20), dp(24));
         scroll.addView(screen);
-        setContentView(scroll);
+        setContentView(root);
 
         TextView title = text("AVEDIT", 34, TEXT, true);
         screen.addView(title);
@@ -153,18 +155,22 @@ public final class MainActivity extends Activity {
         audioPicker = button("Add audio files", false, () -> pick(PICK_TRACKS, "audio/*", true));
         add(screen, audioPicker, 8);
 
+        LinearLayout exportControls = column();
+        exportControls.setBackgroundColor(PANEL);
+        exportControls.setPadding(dp(20), dp(10), dp(20), dp(10));
+        root.addView(exportControls, new LinearLayout.LayoutParams(-1, -2));
         export = button("Export 1-hour video", true, this::exportPressed);
-        add(screen, export, 24);
+        add(exportControls, export, 0);
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
         progress.setVisibility(View.GONE);
-        add(screen, progress, 8);
+        add(exportControls, progress, 6);
         status = text("", 14, MUTED, false);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         status.setVisibility(View.GONE);
-        add(screen, status, 8);
+        add(exportControls, status, 4);
         share = button("Share latest MP4", false, this::shareVideo);
-        add(screen, share, 8);
+        add(exportControls, share, 6);
     }
 
     private void refreshCover() {
