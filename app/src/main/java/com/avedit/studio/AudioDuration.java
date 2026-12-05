@@ -16,32 +16,41 @@ final class AudioDuration {
         MediaExtractor extractor = new MediaExtractor();
         try {
             extractor.setDataSource(context, uri, null);
-            return findAudioDurationUs(extractor);
+            return positiveDurationUs(findAudioFormat(extractor));
         } finally {
             extractor.release();
         }
     }
 
     static long readUs(File file) throws IOException {
+        return positiveDurationUs(readFormat(file));
+    }
+
+    static MediaFormat readFormat(File file) throws IOException {
         MediaExtractor extractor = new MediaExtractor();
         try {
             extractor.setDataSource(file.getAbsolutePath());
-            return findAudioDurationUs(extractor);
+            return findAudioFormat(extractor);
         } finally {
             extractor.release();
         }
     }
 
-    private static long findAudioDurationUs(MediaExtractor extractor) throws IOException {
+    private static MediaFormat findAudioFormat(MediaExtractor extractor) throws IOException {
         for (int index = 0; index < extractor.getTrackCount(); index++) {
             MediaFormat format = extractor.getTrackFormat(index);
             String type = format.getString(MediaFormat.KEY_MIME);
             if (type != null && type.startsWith("audio/")) {
-                long durationUs = format.getLong(MediaFormat.KEY_DURATION, 0);
-                if (durationUs > 0) {
-                    return durationUs;
-                }
+                return format;
             }
+        }
+        throw new IOException("The file has no audio track.");
+    }
+
+    private static long positiveDurationUs(MediaFormat format) throws IOException {
+        long durationUs = format.getLong(MediaFormat.KEY_DURATION, 0);
+        if (durationUs > 0) {
+            return durationUs;
         }
         throw new IOException("The audio duration could not be read.");
     }

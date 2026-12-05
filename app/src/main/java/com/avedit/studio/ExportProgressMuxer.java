@@ -8,6 +8,7 @@ import androidx.media3.common.util.UnstableApi;
 import androidx.media3.muxer.BufferInfo;
 import androidx.media3.muxer.Muxer;
 import androidx.media3.muxer.MuxerException;
+import androidx.media3.transformer.DefaultMuxer;
 import androidx.media3.transformer.InAppMp4Muxer;
 
 import com.google.common.collect.ImmutableList;
@@ -18,16 +19,24 @@ import java.nio.ByteBuffer;
 final class ExportProgressMuxer implements Muxer.Factory {
     private final Muxer.Factory factory;
     private final long durationUs;
+    private final boolean includesVideo;
     private volatile long audioUs;
     private volatile long videoUs;
 
-    ExportProgressMuxer(long durationUs) {
+    ExportProgressMuxer(long durationUs, boolean includesVideo) {
         this.durationUs = durationUs;
-        factory = new InAppMp4Muxer.Factory().setVideoDurationUs(durationUs);
+        this.includesVideo = includesVideo;
+        factory = includesVideo
+                ? new InAppMp4Muxer.Factory().setVideoDurationUs(durationUs)
+                : new DefaultMuxer.Factory();
     }
 
     int percent() {
-        return (int) Math.min(99, 100 * Math.min(audioUs, videoUs) / durationUs);
+        if (durationUs <= 0) {
+            return -1;
+        }
+        long writtenUs = includesVideo ? Math.min(audioUs, videoUs) : audioUs;
+        return (int) Math.min(99, 100.0 * writtenUs / durationUs);
     }
 
     @Override

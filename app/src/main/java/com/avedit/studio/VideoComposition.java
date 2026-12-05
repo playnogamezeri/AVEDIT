@@ -66,20 +66,27 @@ final class VideoComposition {
         }
     }
 
-    static Composition joinAudio(List<Uri> tracks) {
+    static Composition joinAudio(List<Uri> tracks, boolean copyAudio) {
         List<EditedMediaItem> music = new ArrayList<>();
         for (Uri track : tracks) {
+            EditedMediaItem.Builder item = new EditedMediaItem.Builder(MediaItem.fromUri(track))
+                    .setRemoveVideo(true);
+            if (copyAudio) {
+                music.add(item.build());
+                continue;
+            }
             SonicAudioProcessor sampleRate = new SonicAudioProcessor();
             sampleRate.setOutputSampleRateHz(48_000);
             ChannelMixingAudioProcessor channels = new ChannelMixingAudioProcessor();
             channels.putChannelMixingMatrix(ChannelMixingMatrix.createForConstantGain(1, 2));
             channels.putChannelMixingMatrix(ChannelMixingMatrix.createForConstantGain(2, 2));
-            music.add(new EditedMediaItem.Builder(MediaItem.fromUri(track))
-                    .setRemoveVideo(true)
+            music.add(item
                     .setEffects(new Effects(List.of(sampleRate, channels), List.of()))
                     .build());
         }
-        return new Composition.Builder(new EditedMediaItemSequence.Builder(music).build()).build();
+        return new Composition.Builder(new EditedMediaItemSequence.Builder(music).build())
+                .setTransmuxAudio(copyAudio)
+                .build();
     }
 
     static Composition create(File cover, File playlist, long durationUs) {

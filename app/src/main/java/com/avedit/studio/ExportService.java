@@ -28,6 +28,7 @@ import androidx.media3.transformer.Composition;
 import androidx.media3.transformer.DefaultEncoderFactory;
 import androidx.media3.transformer.ExportException;
 import androidx.media3.transformer.ExportResult;
+import androidx.media3.transformer.ProgressHolder;
 import androidx.media3.transformer.Transformer;
 import androidx.media3.transformer.VideoEncoderSettings;
 
@@ -56,7 +57,10 @@ public final class ExportService extends Service {
     static Status status = new Status(false, -1, "");
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private ExportProgressMuxer renderProgress;
+    private final ProgressHolder transformerProgress = new ProgressHolder();
+    private final Runnable progressPoll = this::pollProgress;
+    private ExportProgressMuxer stageProgress;
+    private String stageMessage;
     private Transformer transformer;
     private PowerManager.WakeLock wakeLock;
     private volatile boolean cancelled;
@@ -138,7 +142,7 @@ public final class ExportService extends Service {
             VideoComposition.prepareCover(getContentResolver(), image, coverFile);
 
             byte[] buffer = new byte[256 * 1024];
-            List<Uri> localTracks = new ArrayList<>(tracks.size());
+            List<File> localTracks = new ArrayList<>(tracks.size());
             for (int index = 0; index < tracks.size() && !cancelled; index++) {
                 int number = index + 1;
                 main.post(() -> {
@@ -153,10 +157,11 @@ public final class ExportService extends Service {
                 File localTrack = new File(exportDirectory, "track-" + number);
                 copyTrack(tracks.get(index), localTrack, buffer);
                 if (!cancelled) {
-                    localTracks.add(Uri.fromFile(localTrack));
+                    localTracks.add(localTrack);
                 }
             }
 
+            AudioJoinPlan plan = cancelled ? null : AudioJoinPlan.inspect(localTracks);
             main.post(() -> {
                 if (destroyed) {
                     return;
@@ -165,7 +170,7 @@ public final class ExportService extends Service {
                 if (cancelled) {
                     finish("Export cancelled.");
                 } else {
-                    joinAudio(localTracks);
+                    joinAudio(plan, plan.canCopyAac());
                 }
             });
         } catch (IOException | RuntimeException error) {
@@ -196,8 +201,9 @@ public final class ExportService extends Service {
         }
     }
 
-    private void joinAudio(List<Uri> tracks) {
-        publishStatus(new Status(true, -1, "Joining playlist audio…"));
+    private void joinAudio(AudioJoinPlan plan, boolean copyAudio) {
+        ExportProgressMuxer muxer = new ExportProgressMuxer(plan.estimatedDurationUs(), false);
+        String message = copyAudio ? "Joining matching AAC tracks…" : "Joining playlist audio…";
         try {
             DefaultEncoderFactory encoders = new DefaultEncoderFactory.Builder(this)
                     .setRequestedAudioEncoderSettings(new AudioEncoderSettings.Builder()
@@ -205,34 +211,53 @@ public final class ExportService extends Service {
                     .build();
             transformer = new Transformer.Builder(this)
                     .setEncoderFactory(encoders)
+                    .setMuxerFactory(muxer)
                     .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     .addListener(new Transformer.Listener() {
                         @Override
                         public void onCompleted(Composition composition, ExportResult result) {
                             transformer = null;
-                            inspectJoinedAudio();
+                            inspectJoinedAudio(plan, copyAudio);
                         }
 
                         @Override
                         public void onError(Composition composition, ExportResult result,
                                             ExportException error) {
                             transformer = null;
-                            reportFailure("Couldn’t join the audio tracks (" + error.getErrorCodeName()
-                                    + "). Check the selected files and available space.", error);
+                            if (copyAudio && !cancelled) {
+                                retryAudioJoin(plan, error);
+                            } else if (error.errorCode == ExportException.ERROR_CODE_MUXING_TIMEOUT) {
+                                reportFailure("Audio joining stopped because the encoder stopped producing output.",
+                                        error);
+                            } else {
+                                reportFailure("Couldn’t join the audio tracks (" + error.getErrorCodeName()
+                                        + "). Check the selected files and available space.", error);
+                            }
                         }
                     })
                     .build();
-            transformer.start(VideoComposition.joinAudio(tracks), playlistFile.getAbsolutePath());
+            transformer.start(VideoComposition.joinAudio(plan.tracks(), copyAudio),
+                    playlistFile.getAbsolutePath());
+            showProgress(muxer, message);
         } catch (RuntimeException error) {
             reportFailure("Couldn’t start joining the selected tracks.", error);
         }
     }
 
-    private void inspectJoinedAudio() {
+    private void retryAudioJoin(AudioJoinPlan plan, Exception error) {
+        Log.w("AVEDIT", "AAC copy failed; retrying with audio encoding", error);
+        joinAudio(plan, false);
+    }
+
+    private void inspectJoinedAudio(AudioJoinPlan plan, boolean copyAudio) {
         working = true;
         worker.execute(() -> {
             try {
                 long durationUs = AudioDuration.readUs(playlistFile);
+                if (copyAudio && Math.abs(durationUs - plan.estimatedDurationUs())
+                        > 100_000L + 40_000L * plan.tracks().size()) {
+                    throw new IOException("Copied tracks do not match the playlist duration.");
+                }
                 main.post(() -> {
                     if (destroyed) {
                         return;
@@ -249,7 +274,11 @@ public final class ExportService extends Service {
                 main.post(() -> {
                     if (!destroyed) {
                         working = false;
-                        reportFailure("Couldn’t read the joined audio duration.", error);
+                        if (copyAudio && !cancelled) {
+                            retryAudioJoin(plan, error);
+                        } else {
+                            reportFailure("Couldn’t read the joined audio duration.", error);
+                        }
                     }
                 });
             }
@@ -262,10 +291,10 @@ public final class ExportService extends Service {
                     .setRequestedVideoEncoderSettings(new VideoEncoderSettings.Builder()
                             .setBitrate(1_000_000).build())
                     .build();
-            renderProgress = new ExportProgressMuxer(playlistDurationUs);
+            ExportProgressMuxer muxer = new ExportProgressMuxer(playlistDurationUs, true);
             transformer = new Transformer.Builder(this)
                     .setEncoderFactory(encoders)
-                    .setMuxerFactory(renderProgress)
+                    .setMuxerFactory(muxer)
                     .setVideoMimeType(MimeTypes.VIDEO_H264)
                     .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     .addListener(new Transformer.Listener() {
@@ -289,18 +318,30 @@ public final class ExportService extends Service {
                     })
                     .build();
             transformer.start(VideoComposition.create(coverFile, playlistFile, playlistDurationUs), videoFile.getAbsolutePath());
-            main.post(this::pollProgress);
+            showProgress(muxer, "Rendering MP4…");
         } catch (RuntimeException error) {
             reportFailure("Couldn’t start encoding. Check the selected files and free space.", error);
         }
+    }
+
+    private void showProgress(ExportProgressMuxer muxer, String message) {
+        stageProgress = muxer;
+        stageMessage = message;
+        main.removeCallbacks(progressPoll);
+        pollProgress();
     }
 
     private void pollProgress() {
         if (transformer == null) {
             return;
         }
-        publishStatus(new Status(true, renderProgress.percent(), "Rendering MP4…"));
-        main.postDelayed(this::pollProgress, 1000);
+        int percent = stageProgress.percent();
+        if (percent < 0 && transformer.getProgress(transformerProgress)
+                == Transformer.PROGRESS_STATE_AVAILABLE) {
+            percent = Math.min(99, transformerProgress.progress);
+        }
+        publishStatus(new Status(true, percent, stageMessage));
+        main.postDelayed(progressPoll, 1000);
     }
 
     private void saveVideo() {
